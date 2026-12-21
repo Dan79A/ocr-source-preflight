@@ -382,12 +382,19 @@ jobs:
           assert not any(x in v.lower() for x in ["libcurl","libarchive","libjpeg","libtiff","libwebp","libopenjp2","libgif"])
           def norm(x): return " ".join(unicodedata.normalize("NFC",x).split())
           expected=["Česká republika 12345","Žlutý kůň běží."]
-          debug_flags=("tessedit_dump_pageseg_images","devanagari_split_debugimage","textord_tabfind_show_images")
+          def verify_debug_disabled(api):
+              for flag in ("tessedit_dump_pageseg_images","devanagari_split_debugimage"):
+                  assert api.SetVariable(flag,"0"), ("debug flag write rejected",flag)
+                  assert api.GetBoolVariable(flag) is False, ("boolean debug flag not disabled",flag)
+              flag="textord_tabfind_show_images"
+              assert api.SetVariable(flag,"0"), ("debug flag write rejected",flag)
+              value=api.GetIntVariable(flag)
+              assert type(value) is int and value==0, ("integer debug flag not disabled",flag,value)
           for model in ["fast","best"]:
               for mode in [ocr.PSM.SINGLE_LINE,ocr.PSM.SINGLE_BLOCK]:
                   with ocr.PyTessBaseAPI(path=str(p/model),lang="ces",oem=ocr.OEM.LSTM_ONLY,psm=mode) as api:
-                      for flag in debug_flags:
-                          assert api.SetVariable(flag,"0") and api.GetBoolVariable(flag) is False, ("debug flag not disabled",flag)
+                      verify_debug_disabled(api)
+                      print("DEBUG_PARAMETERS_OK",model,int(mode),flush=True)
                       for i,answer in enumerate(expected):
                           api.SetImageFile(str(p/("line"+str(i)+".png")))
                           api.SetSourceResolution(300)
