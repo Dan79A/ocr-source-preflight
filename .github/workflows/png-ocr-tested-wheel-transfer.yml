@@ -1,0 +1,460 @@
+name: Tested public OCR wheel short retention
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/png-ocr-tested-wheel-transfer.yml'
+
+permissions: {}
+
+jobs:
+  wrapper:
+    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Build and retain tested public OCR wheel for one day'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Pinned public native and Python wrapper build with synthetic text tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PYTHONUNBUFFERED = '1'
+          $env:PYTHONUTF8 = '1'
+          $script = @'
+          import base64, ctypes, hashlib, json, os, pathlib, re, struct, subprocess, sys, tempfile, zlib
+          P = pathlib.Path
+          baseline = 'd07e37a8b507a250a09696253b41e1a82df0240e'
+          root = P(os.environ['VCPKG_INSTALLATION_ROOT'])
+          exe = root / 'vcpkg.exe'
+          def run(args, **kw):
+              return subprocess.run([str(x) for x in args], check=True, **kw)
+          def capture(args, cwd=None):
+              return run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode('utf-8', 'replace')
+          def git(*args):
+              return run(['git','-C',root,*args], stdout=subprocess.PIPE).stdout
+          assert git('rev-parse','HEAD').decode().strip() == baseline, 'Unexpected vcpkg baseline'
+          assert exe.is_file()
+          work = P(tempfile.mkdtemp(prefix='png-ocr-'))
+          overlay = work / 'ports'
+          triplets = work / 'triplets'
+          triplets.mkdir()
+          triplet = 'x64-windows-ocr-release'
+          (triplets / (triplet+'.cmake')).write_text('set(VCPKG_TARGET_ARCHITECTURE x64)\nset(VCPKG_CRT_LINKAGE dynamic)\nset(VCPKG_LIBRARY_LINKAGE dynamic)\nset(VCPKG_BUILD_TYPE release)\n',encoding='utf-8')
+          def replace_once(s, old, new):
+              assert s.count(old)==1, 'Unexpected port text: '+old
+              return s.replace(old,new)
+          def copy_reviewed_port(name, expected):
+              target=overlay/name
+              target.mkdir(parents=True)
+              names=git('ls-tree','-r','--name-only',baseline,'--','ports/'+name+'/').decode().splitlines()
+              assert names
+              for name_in_git in names:
+                  prefix='ports/'+name+'/'
+                  assert name_in_git.startswith(prefix)
+                  rel=P(name_in_git[len(prefix):])
+                  assert not rel.is_absolute() and '..' not in rel.parts
+                  path=target/rel
+                  path.parent.mkdir(parents=True,exist_ok=True)
+                  path.write_bytes(git('show',baseline+':'+name_in_git))
+              for filename, sha in expected.items():
+                  data=(target/filename).read_bytes()
+                  assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==sha, 'Unexpected port blob '+filename
+              return target
+          l=copy_reviewed_port('leptonica',{'vcpkg.json':'eb139a312907954788fc349a62c71ea7c1a1fb41','portfile.cmake':'8a1cd47c7dfb3d7e046b905f884e07b996bb261a','fix-pc-and-config.patch':'a8e05b67200627940f0a10e80a8efc01b3dc20f2','fix-cmake-target-includes.patch':'8e4eb0377ec20a54b5e613252b5cb82d4131dce1'})
+          t=copy_reviewed_port('tesseract',{'vcpkg.json':'f8f7f94df6612b094fa731d5b6bb492a2c1e4dd1','portfile.cmake':'78eec49cb43dabce13131d935820817516c2a278'})
+          def write(path,s):
+              path.write_bytes(s.encode('utf-8'))
+          def read(path):
+              return path.read_text(encoding='utf-8')
+          def write_json(path,obj):
+              write(path,json.dumps(obj,indent=2)+'\n')
+          lm=json.loads(read(l/'vcpkg.json'))
+          lm['port-version']=2
+          lm['dependencies']=[d for d in lm['dependencies'] if d!='libjpeg-turbo' and not (isinstance(d,dict) and d['name']=='tiff')]
+          lm.pop('default-features'); lm.pop('features')
+          # Source modification: downstream PNG-only build and exact upstream security backport.
+          write_json(l/'vcpkg.json',lm)
+          fix="--- a/src/bytearray.c\n+++ b/src/bytearray.c\n@@ -187,6 +187,10 @@ L_BYTEA  *ba;\n \n     if ((data = l_binaryReadStream(fp, &nbytes)) == NULL)\n         return (L_BYTEA *)ERROR_PTR(\"data not read\", __func__, NULL);\n+    if (nbytes > MaxArraySize) {\n+        LEPT_FREE(data);\n+        return (L_BYTEA *)ERROR_PTR(\"stream too large\", __func__, NULL);\n+    }\n     if ((ba = l_byteaCreate(nbytes)) == NULL) {\n         LEPT_FREE(data);\n         return (L_BYTEA *)ERROR_PTR(\"ba not made\", __func__, NULL);\n"
+          write(l/'upstream-c493a776.patch',fix)
+          lp=read(l/'portfile.cmake')
+          lp=replace_once(lp,'        fix-pc-and-config.patch','        upstream-c493a776.patch\n        fix-pc-and-config.patch')
+          start=lp.index('vcpkg_check_features('); end=lp.index('vcpkg_cmake_configure(',start)
+          lp=lp[:start]+lp[end:]
+          lp=replace_once(lp,'        '+chr(36)+'{FEATURE_OPTIONS}\n','        -DENABLE_ZLIB=ON\n        -DENABLE_PNG=ON\n        -DENABLE_GIF=OFF\n        -DENABLE_JPEG=OFF\n        -DENABLE_TIFF=OFF\n        -DENABLE_WEBP=OFF\n        -DENABLE_OPENJPEG=OFF\n        -DSTRICT_CONF=ON\n        -DBUILD_PROG=OFF\n')
+          lp=replace_once(lp,'        -DCMAKE_REQUIRE_FIND_PACKAGE_JPEG=TRUE\n','')
+          lp=replace_once(lp,'        -DCMAKE_REQUIRE_FIND_PACKAGE_TIFF=TRUE\n','')
+          lp=replace_once(lp,'    MAYBE_UNUSED_VARIABLES\n        CMAKE_REQUIRE_FIND_PACKAGE_GIF\n        CMAKE_REQUIRE_FIND_PACKAGE_OpenJPEG\n        CMAKE_REQUIRE_FIND_PACKAGE_WebP\n','')
+          write(l/'portfile.cmake',lp)
+          tm=json.loads(read(t/'vcpkg.json'))
+          tm['port-version']=2
+          tm['dependencies']=[{'name':'leptonica','default-features':False} if d=='leptonica' else d for d in tm['dependencies']]
+          tm.pop('default-features')
+          write_json(t/'vcpkg.json',tm)
+          tp=read(t/'portfile.cmake')
+          tp=replace_once(tp,'        -DLEPT_TIFF_RESULT=ON','        -DLEPT_TIFF_RESULT=1\n        -DDISABLE_TIFF=ON\n        -DGRAPHICS_DISABLED=ON\n        -DENABLE_NATIVE=OFF\n        -DOPENMP_BUILD=OFF')
+          # Activate the upstream guard for optional debug caption fonts, not a new codec.
+          tp=replace_once(tp,'vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS',
+              'vcpkg_replace_string("${SOURCE_PATH}/CMakeLists.txt" "add_definitions(-DHAVE_CONFIG_H)" "add_definitions(-DHAVE_CONFIG_H)\nadd_compile_definitions(TESSERACT_DISABLE_DEBUG_FONTS)")\n\nvcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS')
+          tp=replace_once(tp,'        -DUSE_SYSTEM_ICU=True','        -DUSE_SYSTEM_ICU=True\n        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
+          write(t/'portfile.cmake',tp)
+          manifest={'name':'png-ocr-native-preflight','version-string':'0.1','builtin-baseline':baseline,'dependencies':[{'name':'tesseract','default-features':False}],'overrides':[{'name':'libpng','version':'1.6.59','port-version':1},{'name':'zlib','version':'1.4'}]}
+          write_json(work/'vcpkg.json',manifest)
+          for n in ['libpng','zlib']:
+              print('PORT',n,git('rev-parse',baseline+':ports/'+n+'/portfile.cmake').decode().strip(),flush=True)
+          for path in sorted(overlay.rglob('*')):
+              if path.is_file(): print('RECIPE_SHA256',path.relative_to(overlay),hashlib.sha256(path.read_bytes()).hexdigest(),flush=True)
+          os.environ['VCPKG_DISABLE_METRICS']='1'
+          os.environ['VCPKG_BINARY_SOURCES']='clear'
+          os.environ['VCPKG_MAX_CONCURRENCY']='4'
+          args=[exe,'install','--triplet',triplet,'--host-triplet','x64-windows','--overlay-ports='+str(overlay),'--overlay-triplets='+str(triplets),'--binarysource=clear']
+          plan=capture(args+['--dry-run'],cwd=work)
+          print(plan,flush=True)
+          entries=re.findall(r'(?im)^\s*\*?\s*([a-z0-9-]+)(?:\[[^\]]+\])?:([a-z0-9-]+)@([^\s]+)',plan)
+          expected={('tesseract',triplet,'5.5.5#2'),('leptonica',triplet,'1.87.0#2'),('libpng',triplet,'1.6.59#1'),('zlib',triplet,'1.4'),('vcpkg-cmake','x64-windows','2026-11-09'),('vcpkg-cmake-config','x64-windows','2026-07-21')}
+          assert len(entries)==6 and set(entries)==expected, 'Dependency graph differs from exact reviewed plan'
+          print('PLAN_OK_PNG_ONLY; entries=6',flush=True)
+          # One bounded source build, no binary caches and no artifact publication.
+          run(args,cwd=work)
+          # Verify define in the actual generated native compilation command, not the CMake cache.
+          db=root/'buildtrees'/'tesseract'/(triplet+'-rel')/'compile_commands.json'
+          assert db.is_file(), 'Native compile command database absent'
+          commands=json.loads(db.read_text(encoding='utf-8-sig'))
+          selected=[x['command'] for x in commands if P(x['file']).name=='tesseractclass.cpp']
+          assert selected and all(re.search(r'(?:^|\s)[/-]D\s*"?TESSERACT_DISABLE_DEBUG_FONTS(?=["=\s]|$)',c) for c in selected), 'Native debug font define missing'
+          print('DEBUG_FONT_COMPILE_DEFINE_OK',len(selected),flush=True)
+          # Verify the actual extracted and patched file, not just the intended recipe.
+          candidates=list((root/'buildtrees'/'leptonica'/'src').rglob('bytearray.c'))
+          assert candidates, 'Patched Leptonica source not available for proof'
+          patched='60a6546d8bdd48fdbd5724d3586552d445349676d5d29ef8f13bac84c78fe9f0'
+          matches=[p for p in candidates if hashlib.sha256(p.read_bytes().replace(b'\r\n',b'\n')).hexdigest()==patched]
+          assert matches, 'Expected patched source hash not found'
+          print('PATCHED_SOURCE_SHA256',patched,flush=True)
+          installed=work/'vcpkg_installed'/triplet
+          binpath=installed/'bin'
+          assert binpath.is_dir()
+          dlls=sorted(binpath.glob('*.dll'))
+          for path in dlls:
+              print('NATIVE_SHA256',path.name,hashlib.sha256(path.read_bytes()).hexdigest(),flush=True)
+          assert len(dlls)==4, 'Unexpected DLL count'
+          def single(pattern):
+              found=[p for p in dlls if re.fullmatch(pattern,p.name,re.I)]
+              assert len(found)==1, (pattern,[p.name for p in dlls])
+              return found[0]
+          lept=single(r'(lib)?leptonica(?:-[\d.]+)?\.dll')
+          single(r'(lib)?tesseract(?:[\d.]+)?\.dll')
+          single(r'(lib)?png(?:16)?\.dll')
+          single(r'libz\.dll')
+          for name in ['tesseract','leptonica','libpng','zlib']:
+              f=installed/'share'/name/'copyright'
+              assert f.is_file() and f.stat().st_size>100
+              print('LICENSE_SHA256',name,hashlib.sha256(f.read_bytes()).hexdigest(),flush=True)
+          pydir=os.add_dll_directory(str(binpath))
+          lib=ctypes.CDLL(str(lept))
+          for fn in ['getLeptonicaVersion','getImagelibVersions']:
+              getattr(lib,fn).restype=ctypes.c_char_p
+              print(fn,getattr(lib,fn)().decode('ascii','replace'),flush=True)
+          lib.pixRead.argtypes=[ctypes.c_char_p]; lib.pixRead.restype=ctypes.c_void_p
+          lib.pixGetWidth.argtypes=[ctypes.c_void_p]; lib.pixGetWidth.restype=ctypes.c_int
+          lib.pixGetHeight.argtypes=[ctypes.c_void_p]; lib.pixGetHeight.restype=ctypes.c_int
+          lib.pixDestroy.argtypes=[ctypes.POINTER(ctypes.c_void_p)]; lib.pixDestroy.restype=None
+          def chunk(tp,d):
+              return struct.pack('>I',len(d))+tp+d+struct.pack('>I',zlib.crc32(tp+d)&0xffffffff)
+          width,height=32,16
+          rows=b''.join(b'\0'+bytes([0 if x<16 else 255 for x in range(width)]) for _ in range(height))
+          image=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,0,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b'')
+          old=os.getcwd()
+          os.chdir(work)
+          try:
+              P('synthetic.png').write_bytes(image)
+              P('invalid.png').write_bytes(b'Not a PNG.')
+              P('synthetic.gif').write_bytes(base64.b64decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'))
+              pix=lib.pixRead(b'synthetic.png')
+              assert pix and (lib.pixGetWidth(pix),lib.pixGetHeight(pix))==(32,16)
+              holder=ctypes.c_void_p(pix); lib.pixDestroy(ctypes.byref(holder)); assert holder.value is None
+              assert not lib.pixRead(b'invalid.png'), 'Invalid PNG unexpectedly accepted'
+              assert not lib.pixRead(b'synthetic.gif'), 'Disabled GIF unexpectedly accepted'
+          finally:
+              os.chdir(old)
+          print('NATIVE_LEPTONICA_PNG_OK; invalid_png_rejected; gif_rejected',flush=True)
+          cli=installed/'tools'/'tesseract'/'tesseract.exe'
+          assert cli.is_file()
+          env=os.environ.copy(); env['PATH']=str(binpath)+os.pathsep+env['PATH']
+          ver=run([cli,'--version'],env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT).stdout.decode('utf-8','replace')
+          print(ver,flush=True)
+          assert re.search(r'(?im)^tesseract\s+5\.5\.5\b',ver)
+          assert not re.search(r'(?i)\b(libcurl|libarchive|libjpeg|libtiff|libwebp|libopenjp2|libgif)\b',ver)
+          print('NATIVE_ENGINE_SMOKE_OK; VERSION_AND_PNG_ONLY_NOT_OCR_ACCURACY',flush=True)
+          # Integrated public CPython 3.14 wrapper verification, no private input or publication.
+          import csv, io, shutil, urllib.request, unicodedata, zipfile
+          assert os.name == 'nt'
+          source_ref='fa31d7e2eed28f98d9f9ebf7131de21892decaa0'
+          python=P(os.environ['RUNNER_TOOL_CACHE'])/'Python'/'3.14.11'/'x64'/'python.exe'
+          assert python.is_file(), 'Pinned CPython not present in runner tool cache'
+          print(capture([python,'-I','-c','import sys,struct; assert sys.version_info[:3]==(3,14,11) and struct.calcsize("P")==8; print(sys.version)']),flush=True)
+          builder=work/'build-venv'; run([python,'-I','-m','venv',builder])
+          bpy=builder/'Scripts'/'python.exe'
+          lock={'Cython==3.3.1':'7bcc6de1603d8180667b40f4014be142d7d62cfc10af0184ad8d6a83847a2ced',
+          'setuptools==84.2.1':'ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2',
+          'delvewheel==1.13.2':'acdb03e1d7040982db65e525065f08163e9dedad54eeb8c7038be61f76c08816',
+          'pefile==2024.8.26':'76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f'}
+          req=work/'build-requirements.txt'; write(req,''.join(k+' --hash=sha256:'+v+'\n' for k,v in lock.items()))
+          # Public build-only environment. Known setuptools exclusion bypass is addressed here by a fresh
+          # public ASCII source and exact ZIP member/RECORD checks; no publication and no confidential inputs.
+          run([bpy,'-I','-m','pip','--isolated','--disable-pip-version-check','install','--index-url','https://pypi.org/simple','--no-cache-dir','--require-hashes','--no-deps','--only-binary=:all:','-r',req])
+          run([bpy,'-I','-m','pip','--isolated','check'])
+          source=work/'public-wrapper'
+          git_env=os.environ.copy(); git_env['GIT_TERMINAL_PROMPT']='0'; git_env['GIT_CONFIG_NOSYSTEM']='1'
+          run(['git','-c','core.hooksPath=NUL','clone','--depth','1','--branch','v2.13.0','--no-recurse-submodules','https://github.com/sirfz/tesserocr.git',source],env=git_env)
+          assert capture(['git','-C',source,'rev-parse','HEAD']).strip()==source_ref
+          assert capture(['git','-C',source,'status','--porcelain']).strip()==''
+          def blobfile(path,expected):
+              raw=run(['git','-C',source,'show','HEAD:'+path],stdout=subprocess.PIPE).stdout
+              assert hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()==expected
+              assert (source/path).read_bytes().replace(b'\r\n',b'\n')==raw.replace(b'\r\n',b'\n')
+              return raw
+          setup_bytes=blobfile('setup.py','989a9ff8f0d8fa2b0e1fc7ea8d90a7811e6af8c5')
+          blobfile('pyproject.toml','cc5170751a84347a890cd95611e0971cfd73f759')
+          blobfile('tesserocr/tesserocr.templ.pyx','43f100bc2bee3ce802349907732bfda078837ef1')
+          blobfile('tesserocr/__init__.py','0f6c42872e6d0e4078d26226a7c9fbc3f4b59a71')
+          blobfile('LICENSE','1552d3d6b9e682746ac273f7295e05b720f79267')
+          assert all(p.relative_to(source).as_posix().isascii() for p in source.rglob('*') if '.git' not in p.relative_to(source).parts)
+          licdir=source/'LICENSES'; licdir.mkdir()
+          for name in ['tesseract','leptonica','libpng','zlib']:
+              shutil.copyfile(installed/'share'/name/'copyright',licdir/(name+'.txt'))
+          # Build-only explicit wiring, not a change to runtime source. Reject any fallback to unrelated
+          # installed Tesseract, pkg-config, or arbitrary .lib. The exact native CLI version passed above.
+          st=setup_bytes.decode('utf-8')
+          a=st.index('def get_build_args():'); b=st.index('def render_templates(',a)
+          replacement='''def get_build_args():
+              base = os.environ["PUBLIC_OCR_NATIVE_ROOT"]
+              libs = os.path.join(base, "lib")
+              a = glob.glob(os.path.join(libs, "tesseract55.lib"))
+              b = glob.glob(os.path.join(libs, "lept*.lib"))
+              assert len(a) == 1 and len(b) == 1, (a, b)
+              return {"libraries": [os.path.splitext(os.path.basename(x))[0] for x in a+b],
+                      "library_dirs": [libs], "include_dirs": [os.path.join(base, "include")],
+                      "template_context": {"TESSERACT_MAJOR_VERSION": 5, "TESSERACT_VERSION": 0x05050500}}
+          
+          
+          '''
+          st=st[:a]+replacement+st[b:]
+          st=replace_once(st,'license_files=["LICENSE", *glob.glob(".wheel-licenses/**/*", recursive=True)],','license_files=["LICENSE", "LICENSES/tesseract.txt", "LICENSES/leptonica.txt", "LICENSES/libpng.txt", "LICENSES/zlib.txt"],')
+          write(source/'setup.py',st)
+          print('WRAPPER_BUILD_SETUP_SHA256',hashlib.sha256((source/'setup.py').read_bytes()).hexdigest(),flush=True)
+          benv=os.environ.copy()
+          for key in list(benv):
+              if key.startswith(('PYTHONPATH','PYTHONHOME','PIP_')) or key in ('LIBPATH','LIB','INCLUDE','PKG_CONFIG_PATH','PKG_CONFIG_LIBDIR','TESSDATA_PREFIX'):
+                  benv.pop(key,None)
+          benv['PUBLIC_OCR_NATIVE_ROOT']=str(installed)
+          benv['CL']='/DTESSERACT_DISABLE_DEBUG_FONTS'  # same guard if wrapper includes internal headers
+          benv.pop('_CL_',None)
+          benv['PATH']=str(binpath)+os.pathsep+str(cli.parent)+os.pathsep+benv['PATH']
+          benv['PIP_NO_INDEX']='1'; benv['PIP_DISABLE_PIP_VERSION_CHECK']='1'
+          rawdir=work/'raw-wheel'; rawdir.mkdir()
+          run([bpy,'-I','-m','pip','--isolated','--disable-pip-version-check','wheel','--no-index','--no-deps','--no-build-isolation','--wheel-dir',rawdir,source],cwd=work,env=benv)
+          raw=rawdir/'tesserocr-2.13.0-cp314-cp314-win_amd64.whl'; assert raw.is_file()
+          dist='tesserocr-2.13.0.dist-info/'
+          names={'tesserocr/__init__.py','tesserocr/__init__.pyi','tesserocr/tesserocr.cp314-win_amd64.pyd',dist+'METADATA',dist+'WHEEL',dist+'top_level.txt',dist+'RECORD',dist+'licenses/LICENSE'}
+          names.update(dist+'licenses/LICENSES/'+n+'.txt' for n in ('tesseract','leptonica','libpng','zlib'))
+          dllnames={'leptonica-1.87.0.dll','libpng16.dll','libz.dll','tesseract55.dll'}
+          repair_names=names|{('tesserocr.libs/'+n) for n in dllnames}|{dist+'DELVEWHEEL'}
+          optional={'tesserocr.libs/.load-order-tesserocr-2.13.0'}
+          def check_wheel(path,repaired=False):
+              with zipfile.ZipFile(path) as z:
+                  members=z.namelist()
+                  assert len(members)==len(set(members)) and len(members)==len({n.lower() for n in members})
+                  dirs={i.filename for i in z.infolist() if i.is_dir()}
+                  permitted_dirs={'tesserocr/','tesserocr.libs/',dist+'licenses/',dist+'licenses/LICENSES/'} if repaired else set()
+                  assert dirs<=permitted_dirs, ('unexpected directory',sorted(dirs-permitted_dirs))
+                  for i in z.infolist():
+                      assert ((i.external_attr >> 16) & 0o170000)!=0o120000, 'symlink entry'
+                      if i.is_dir():
+                          assert i.file_size==0 and z.read(i)==b'', 'nonempty directory entry'
+                  actual=set(members)-dirs
+                  expected=repair_names if repaired else names
+                  assert expected<=actual and actual<=(expected|optional if repaired else expected), (sorted(actual-expected),sorted(expected-actual))
+                  assert not z.testzip()
+                  rows=list(csv.reader(io.StringIO(z.read(dist+'RECORD').decode('utf-8'))))
+                  assert len(rows)==len(actual) and {r[0] for r in rows}==actual
+                  for name,digest,size in rows:
+                      if name==dist+'RECORD':
+                          assert digest==size==''
+                          continue
+                      data=z.read(name)
+                      assert size==str(len(data)) and digest=='sha256='+base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip('=')
+                  assert b'Tag: cp314-cp314-win_amd64' in z.read(dist+'WHEEL')
+                  assert b'Name: tesserocr' in z.read(dist+'METADATA') and b'Version: 2.13.0' in z.read(dist+'METADATA')
+                  assert not re.search(rb'(?mi)^Requires-Dist:',z.read(dist+'METADATA'))
+                  assert z.read(dist+'licenses/LICENSE').replace(b'\r\n',b'\n')==(source/'LICENSE').read_bytes().replace(b'\r\n',b'\n')
+                  for n in ('tesseract','leptonica','libpng','zlib'):
+                      assert z.read(dist+'licenses/LICENSES/'+n+'.txt')==(licdir/(n+'.txt')).read_bytes()
+                  if repaired:
+                      for n in dllnames:
+                          assert z.read('tesserocr.libs/'+n)==(binpath/n).read_bytes(), 'Vendored DLL bytes changed'
+                      print('WHEEL_RECORD_AND_ALLOWLIST_OK',len(members),'members; 4 exact DLLs, 5 exact license files',flush=True)
+          check_wheel(raw)
+          # Repair with the four known source-built DLLs only; require system-provided MSVC runtime
+          # rather than silently bundling a redistributable with unreviewed license/versions.
+          repaired=work/'repaired-wheel'; repaired.mkdir()
+          exclude='msvcp140*.dll;vcruntime140*.dll;concrt140.dll;ucrtbase.dll'
+          run([bpy,'-I','-m','delvewheel','repair','--add-path',binpath,'--include',';'.join(sorted(dllnames)),'--exclude',exclude,'--no-mangle-all','--wheel-dir',repaired,raw],env=benv)
+          whl=repaired/raw.name; assert whl.is_file()
+          check_wheel(whl,True)
+          tested_wheel_sha=hashlib.sha256(whl.read_bytes()).hexdigest()
+          tested_wheel_size=whl.stat().st_size
+          print('WHEEL_SHA256',whl.name,tested_wheel_sha,tested_wheel_size,flush=True)
+          # Inspect normal and delay imports for the exact five wheel native files using pinned pefile.
+          audit=work/'audit_pe.py'
+          write(audit,'''import sys, pathlib, zipfile, re, pefile, os
+          w=pathlib.Path(sys.argv[1]); base=pathlib.Path(sys.argv[2])
+          native={"tesseract55.dll","leptonica-1.87.0.dll","libpng16.dll","libz.dll"}
+          system=pathlib.Path(os.environ["SystemRoot"])/"System32"
+          with zipfile.ZipFile(w) as z:
+              files=[n for n in z.namelist() if n.endswith((".dll",".pyd"))]
+              assert len(files)==5
+              for name in sorted(files):
+                  pe=pefile.PE(data=z.read(name),fast_load=True)
+                  assert pe.FILE_HEADER.Machine==0x8664
+                  pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"]])
+                  entries=[]
+                  for field in ("DIRECTORY_ENTRY_IMPORT","DIRECTORY_ENTRY_DELAY_IMPORT"):
+                      for ent in getattr(pe,field,[]):
+                          dll=ent.dll.decode("ascii").lower()
+                          assert re.fullmatch(r"[a-z0-9_.-]+[.]dll",dll)
+                          if dll in native: kind="bundled"
+                          elif re.fullmatch(r"(api|ext)-ms-win-[a-z0-9-]+[.]dll",dll): kind="OS API-set"
+                          elif dll=="python314.dll" and (base/dll).is_file(): kind="CPython"
+                          elif (system/dll).is_file(): kind="OS/installed runtime"
+                          else: raise AssertionError(("unresolved static/delay dependency",name,dll))
+                          assert not re.search(r"curl|archive|ssl|crypto|ssh|xml2|jpeg|tiff|webp|gif|openjp",dll),("unexpected import",dll)
+                          entries.append((field,dll,kind))
+                  print("PE_IMPORTS",name,entries,flush=True)
+                  pe.close()
+          print("PE_NORMAL_DELAY_CHECK_OK; not runtime isolation",flush=True)
+          ''')
+          run([bpy,'-I',audit,whl,python.parent])
+          # Independently public, exact model versions. No private source or fixture reused.
+          models=[('fast','tessdata_fast','65727574dfcd264acbb0c3e07860e4e9e9b22185','934bcaf97ef3348413263331131c9fa7f55f30db333c711929c124fb635f7e1b'),
+          ('best','tessdata_best','e2aad9b983032bb1beff9133104a67cdbb87ca4d','d821773116d3c4e0360ea750066436c60ae45af02c39da3a840a543d761b3f41')]
+          fixtures=work/'public-fixtures'; fixtures.mkdir()
+          for label,repo,rev,sha in models:
+              folder=fixtures/label; folder.mkdir()
+              url='https://raw.githubusercontent.com/tesseract-ocr/'+repo+'/'+rev+'/ces.traineddata'
+              with urllib.request.urlopen(url,timeout=60) as response:
+                  blob=response.read(64*1024*1024+1)
+              assert 0<len(blob)<=64*1024*1024 and hashlib.sha256(blob).hexdigest()==sha,(label,'model digest mismatch')
+              (folder/'ces.traineddata').write_bytes(blob)
+              print('MODEL_SHA256',label,sha,len(blob),flush=True)
+          # Draw two newly generated public synthetic lines, entirely separate from any prior fixtures.
+          render=work/'render.ps1'
+          render.write_text(r"""param([string]$Out)
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Drawing
+          $rows = @('Česká republika 12345','Žlutý kůň běží.')
+          for ($i=0; $i -lt $rows.Count; $i++) {
+            $bmp = [System.Drawing.Bitmap]::new(1200,180)
+            $bmp.SetResolution(300,300)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $font = [System.Drawing.Font]::new('Arial',64,[System.Drawing.FontStyle]::Regular,[System.Drawing.GraphicsUnit]::Pixel)
+            $g.Clear([System.Drawing.Color]::White)
+            $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+            $g.DrawString($rows[$i],$font,[System.Drawing.Brushes]::Black,[float]30,[float]30)
+            $bmp.Save((Join-Path $Out ('line'+$i+'.png')),[System.Drawing.Imaging.ImageFormat]::Png)
+            $font.Dispose(); $g.Dispose(); $bmp.Dispose()
+          }
+          """,encoding='utf-8-sig')
+          run([P(os.environ['SystemRoot'])/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe','-NoProfile','-NonInteractive','-File',render,'-Out',fixtures])
+          testenv=work/'runtime-venv'; run([python,'-I','-m','venv',testenv]); tpy=testenv/'Scripts'/'python.exe'
+          clean=os.environ.copy()
+          for k in list(clean):
+              if k.startswith(('PYTHON','PIP_','VCPKG_','CONDA_')) or k in ('TESSDATA_PREFIX','LIBPATH','LIB','INCLUDE','PKG_CONFIG_PATH','PKG_CONFIG_LIBDIR','PUBLIC_OCR_NATIVE_ROOT'):
+                  clean.pop(k,None)
+          clean['PATH']=str(P(os.environ['SystemRoot'])/'System32')+os.pathsep+os.environ['SystemRoot']
+          clean['OMP_THREAD_LIMIT']='1'
+          run([tpy,'-I','-m','pip','--isolated','--disable-pip-version-check','install','--no-index','--no-deps',whl],cwd=fixtures,env=clean)
+          smoke=work/'smoke_wrapper.py'
+          write(smoke,'''import sys, os, pathlib, ctypes, unicodedata, importlib.util
+          import tesserocr as ocr
+          from ctypes import wintypes
+          p=pathlib.Path(sys.argv[1]); assert importlib.util.find_spec("PIL") is None
+          assert ocr.__version__=="2.13.0"
+          v=ocr.tesseract_version(); print("WRAPPER_VERSION",v,flush=True)
+          assert "tesseract 5.5.5" in v and "leptonica-1.87.0" in v and "libpng 1.6.59" in v and "zlib 1.4" in v
+          assert not any(x in v.lower() for x in ["libcurl","libarchive","libjpeg","libtiff","libwebp","libopenjp2","libgif"])
+          def norm(x): return " ".join(unicodedata.normalize("NFC",x).split())
+          expected=["Česká republika 12345","Žlutý kůň běží."]
+          def verify_debug_disabled(api):
+              for flag in ("tessedit_dump_pageseg_images","devanagari_split_debugimage"):
+                  assert api.SetVariable(flag,"0"), ("debug flag write rejected",flag)
+                  assert api.GetBoolVariable(flag) is False, ("boolean debug flag not disabled",flag)
+              flag="textord_tabfind_show_images"
+              assert api.SetVariable(flag,"0"), ("debug flag write rejected",flag)
+              value=api.GetIntVariable(flag)
+              assert type(value) is int and value==0, ("integer debug flag not disabled",flag,value)
+          for model in ["fast","best"]:
+              for mode in [ocr.PSM.SINGLE_LINE,ocr.PSM.SINGLE_BLOCK]:
+                  with ocr.PyTessBaseAPI(path=str(p/model),lang="ces",oem=ocr.OEM.LSTM_ONLY,psm=mode) as api:
+                      verify_debug_disabled(api)
+                      print("DEBUG_PARAMETERS_OK",model,int(mode),flush=True)
+                      for i,answer in enumerate(expected):
+                          api.SetImageFile(str(p/("line"+str(i)+".png")))
+                          api.SetSourceResolution(300)
+                          text=norm(api.GetUTF8Text())
+                          print("OCR_CASE",model,int(mode),i,ascii(text),flush=True)
+                          assert text==answer,(model,int(mode),i,ascii(text),ascii(answer))
+                          api.Clear()
+          # Verify actual loaded native DLL paths without exposing unrelated installed modules.
+          kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+          kernel.GetModuleHandleW.argtypes=[wintypes.LPCWSTR]; kernel.GetModuleHandleW.restype=wintypes.HMODULE
+          kernel.GetModuleFileNameW.argtypes=[wintypes.HMODULE,wintypes.LPWSTR,wintypes.DWORD]; kernel.GetModuleFileNameW.restype=wintypes.DWORD
+          package=pathlib.Path(ocr.__file__).resolve().parent.parent/"tesserocr.libs"
+          for name in ["tesseract55.dll","leptonica-1.87.0.dll","libpng16.dll","libz.dll"]:
+              h=kernel.GetModuleHandleW(name); assert h,(name,"not loaded")
+              b=ctypes.create_unicode_buffer(32768); n=kernel.GetModuleFileNameW(h,b,len(b)); assert 0<n<len(b)
+              actual=pathlib.Path(b.value).resolve()
+              assert actual==package/name,(name,actual,package/name)
+              print("APP_LOCAL_DLL_OK",name,flush=True)
+          (p/"empty").mkdir()
+          try:
+              with ocr.PyTessBaseAPI(path=str(p/"empty"),lang="ces",oem=ocr.OEM.LSTM_ONLY): pass
+          except RuntimeError:
+              print("MISSING_MODEL_REJECTED",flush=True)
+          else: raise AssertionError("Missing model unexpectedly accepted")
+          print("WRAPPER_CZECH_SMOKE_OK; cases=8; missing_model_rejected; 4 app-local DLL paths",flush=True)
+          ''')
+          result=subprocess.run([str(tpy),'-I',str(smoke),str(fixtures)],cwd=fixtures,env=clean,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120)
+          stdout=result.stdout.decode('utf-8','backslashreplace'); stderr=result.stderr.decode('utf-8','backslashreplace')
+          print(stdout,flush=True); print(stderr,file=sys.stderr,flush=True)
+          assert result.returncode==0, ('runtime exit',result.returncode)
+          assert not re.search(r'(?i)pixReadMemTiff|pixaGenerateFontFromString|bmfCreate|font pixa not made|tiff: no pix returned',stderr+'\n'+stdout), 'Unexpected internal font failure'
+          assert not list(fixtures.rglob('*.pdf')), 'Unexpected debug PDF'
+          print('DEBUG_FONT_RUNTIME_OK; no internal font failure or debug PDF',flush=True)
+          # Only after all runtime/negative/integrity gates pass, copy exactly the tested public wheel.
+          assert 0<tested_wheel_size<=8*1024*1024
+          export_dir=P(os.environ['RUNNER_TEMP'])/'tested-public-ocr-wheel'
+          export_dir.mkdir(exist_ok=False)
+          export_wheel=export_dir/whl.name
+          shutil.copyfile(whl,export_wheel)
+          assert export_wheel.name=='tesserocr-2.13.0-cp314-cp314-win_amd64.whl'
+          assert export_wheel.stat().st_size==tested_wheel_size and hashlib.sha256(export_wheel.read_bytes()).hexdigest()==tested_wheel_sha
+          assert list(export_dir.iterdir())==[export_wheel]
+          print('TESTED_PUBLIC_WHEEL_STAGED',tested_wheel_sha,tested_wheel_size,flush=True)
+          print('PUBLIC_WRAPPER_PREFLIGHT_OK; one exact public wheel staged only; not Windows 10 acceptance',flush=True)
+          '@
+          $path = Join-Path $env:RUNNER_TEMP 'png-ocr-wrapper-preflight.py'
+          Set-Content -LiteralPath $path -Value $script -Encoding utf8
+          & python $path
+          if ($LASTEXITCODE -ne 0) { throw 'Wrapper preflight failed' }
+
+      - name: Retain only the tested public wheel for one day
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tested-public-ocr-wheel
+          path: ${{ runner.temp }}/tested-public-ocr-wheel/tesserocr-2.13.0-cp314-cp314-win_amd64.whl
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          include-hidden-files: false
+          overwrite: false
+          archive: true
