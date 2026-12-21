@@ -87,12 +87,16 @@ jobs:
           lp=replace_once(lp,'    MAYBE_UNUSED_VARIABLES\n        CMAKE_REQUIRE_FIND_PACKAGE_GIF\n        CMAKE_REQUIRE_FIND_PACKAGE_OpenJPEG\n        CMAKE_REQUIRE_FIND_PACKAGE_WebP\n','')
           write(l/'portfile.cmake',lp)
           tm=json.loads(read(t/'vcpkg.json'))
-          tm['port-version']=1
+          tm['port-version']=2
           tm['dependencies']=[{'name':'leptonica','default-features':False} if d=='leptonica' else d for d in tm['dependencies']]
           tm.pop('default-features')
           write_json(t/'vcpkg.json',tm)
           tp=read(t/'portfile.cmake')
           tp=replace_once(tp,'        -DLEPT_TIFF_RESULT=ON','        -DLEPT_TIFF_RESULT=1\n        -DDISABLE_TIFF=ON\n        -DGRAPHICS_DISABLED=ON\n        -DENABLE_NATIVE=OFF\n        -DOPENMP_BUILD=OFF')
+          # Activate the upstream guard for optional debug caption fonts, not a new codec.
+          tp=replace_once(tp,'vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS',
+              'vcpkg_replace_string("${SOURCE_PATH}/CMakeLists.txt" "add_definitions(-DHAVE_CONFIG_H)" "add_definitions(-DHAVE_CONFIG_H)\nadd_compile_definitions(TESSERACT_DISABLE_DEBUG_FONTS)")\n\nvcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS')
+          tp=replace_once(tp,'        -DUSE_SYSTEM_ICU=True','        -DUSE_SYSTEM_ICU=True\n        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
           write(t/'portfile.cmake',tp)
           manifest={'name':'png-ocr-native-preflight','version-string':'0.1','builtin-baseline':baseline,'dependencies':[{'name':'tesseract','default-features':False}],'overrides':[{'name':'libpng','version':'1.6.59','port-version':1},{'name':'zlib','version':'1.4'}]}
           write_json(work/'vcpkg.json',manifest)
@@ -107,11 +111,18 @@ jobs:
           plan=capture(args+['--dry-run'],cwd=work)
           print(plan,flush=True)
           entries=re.findall(r'(?im)^\s*\*?\s*([a-z0-9-]+)(?:\[[^\]]+\])?:([a-z0-9-]+)@([^\s]+)',plan)
-          expected={('tesseract',triplet,'5.5.5#1'),('leptonica',triplet,'1.87.0#2'),('libpng',triplet,'1.6.59#1'),('zlib',triplet,'1.4'),('vcpkg-cmake','x64-windows','2026-11-09'),('vcpkg-cmake-config','x64-windows','2026-07-21')}
+          expected={('tesseract',triplet,'5.5.5#2'),('leptonica',triplet,'1.87.0#2'),('libpng',triplet,'1.6.59#1'),('zlib',triplet,'1.4'),('vcpkg-cmake','x64-windows','2026-11-09'),('vcpkg-cmake-config','x64-windows','2026-07-21')}
           assert len(entries)==6 and set(entries)==expected, 'Dependency graph differs from exact reviewed plan'
           print('PLAN_OK_PNG_ONLY; entries=6',flush=True)
           # One bounded source build, no binary caches and no artifact publication.
           run(args,cwd=work)
+          # Verify define in the actual generated native compilation command, not the CMake cache.
+          db=root/'buildtrees'/'tesseract'/(triplet+'-rel')/'compile_commands.json'
+          assert db.is_file(), 'Native compile command database absent'
+          commands=json.loads(db.read_text(encoding='utf-8-sig'))
+          selected=[x['command'] for x in commands if P(x['file']).name=='tesseractclass.cpp']
+          assert selected and all(re.search(r'(?:^|\s)[/-]D\s*"?TESSERACT_DISABLE_DEBUG_FONTS(?=["=\s]|$)',c) for c in selected), 'Native debug font define missing'
+          print('DEBUG_FONT_COMPILE_DEFINE_OK',len(selected),flush=True)
           # Verify the actual extracted and patched file, not just the intended recipe.
           candidates=list((root/'buildtrees'/'leptonica'/'src').rglob('bytearray.c'))
           assert candidates, 'Patched Leptonica source not available for proof'
@@ -236,6 +247,8 @@ jobs:
               if key.startswith(('PYTHONPATH','PYTHONHOME','PIP_')) or key in ('LIBPATH','LIB','INCLUDE','PKG_CONFIG_PATH','PKG_CONFIG_LIBDIR','TESSDATA_PREFIX'):
                   benv.pop(key,None)
           benv['PUBLIC_OCR_NATIVE_ROOT']=str(installed)
+          benv['CL']='/DTESSERACT_DISABLE_DEBUG_FONTS'  # same guard if wrapper includes internal headers
+          benv.pop('_CL_',None)
           benv['PATH']=str(binpath)+os.pathsep+str(cli.parent)+os.pathsep+benv['PATH']
           benv['PIP_NO_INDEX']='1'; benv['PIP_DISABLE_PIP_VERSION_CHECK']='1'
           rawdir=work/'raw-wheel'; rawdir.mkdir()
@@ -369,15 +382,19 @@ jobs:
           assert not any(x in v.lower() for x in ["libcurl","libarchive","libjpeg","libtiff","libwebp","libopenjp2","libgif"])
           def norm(x): return " ".join(unicodedata.normalize("NFC",x).split())
           expected=["Česká republika 12345","Žlutý kůň běží."]
+          debug_flags=("tessedit_dump_pageseg_images","devanagari_split_debugimage","textord_tabfind_show_images")
           for model in ["fast","best"]:
-              with ocr.PyTessBaseAPI(path=str(p/model),lang="ces",oem=ocr.OEM.LSTM_ONLY,psm=ocr.PSM.SINGLE_LINE) as api:
-                  for i,answer in enumerate(expected):
-                      api.SetImageFile(str(p/("line"+str(i)+".png")))
-                      api.SetSourceResolution(300)
-                      text=norm(api.GetUTF8Text())
-                      print("OCR_CASE",model,i,repr(text),flush=True)
-                      assert text==answer,(model,i,text,answer)
-                      api.Clear()
+              for mode in [ocr.PSM.SINGLE_LINE,ocr.PSM.SINGLE_BLOCK]:
+                  with ocr.PyTessBaseAPI(path=str(p/model),lang="ces",oem=ocr.OEM.LSTM_ONLY,psm=mode) as api:
+                      for flag in debug_flags:
+                          assert api.SetVariable(flag,"0") and api.GetBoolVariable(flag) is False, ("debug flag not disabled",flag)
+                      for i,answer in enumerate(expected):
+                          api.SetImageFile(str(p/("line"+str(i)+".png")))
+                          api.SetSourceResolution(300)
+                          text=norm(api.GetUTF8Text())
+                          print("OCR_CASE",model,int(mode),i,ascii(text),flush=True)
+                          assert text==answer,(model,int(mode),i,ascii(text),ascii(answer))
+                          api.Clear()
           # Verify actual loaded native DLL paths without exposing unrelated installed modules.
           kernel=ctypes.WinDLL("kernel32",use_last_error=True)
           kernel.GetModuleHandleW.argtypes=[wintypes.LPCWSTR]; kernel.GetModuleHandleW.restype=wintypes.HMODULE
@@ -395,9 +412,15 @@ jobs:
           except RuntimeError:
               print("MISSING_MODEL_REJECTED",flush=True)
           else: raise AssertionError("Missing model unexpectedly accepted")
-          print("WRAPPER_CZECH_SMOKE_OK; cases=4; missing_model_rejected; 4 app-local DLL paths",flush=True)
+          print("WRAPPER_CZECH_SMOKE_OK; cases=8; missing_model_rejected; 4 app-local DLL paths",flush=True)
           ''')
-          run([tpy,'-I',smoke,fixtures],cwd=fixtures,env=clean)
+          result=subprocess.run([str(tpy),'-I',str(smoke),str(fixtures)],cwd=fixtures,env=clean,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120)
+          stdout=result.stdout.decode('utf-8','backslashreplace'); stderr=result.stderr.decode('utf-8','backslashreplace')
+          print(stdout,flush=True); print(stderr,file=sys.stderr,flush=True)
+          assert result.returncode==0, ('runtime exit',result.returncode)
+          assert not re.search(r'(?i)pixReadMemTiff|pixaGenerateFontFromString|bmfCreate|font pixa not made|tiff: no pix returned',stderr+'\n'+stdout), 'Unexpected internal font failure'
+          assert not list(fixtures.rglob('*.pdf')), 'Unexpected debug PDF'
+          print('DEBUG_FONT_RUNTIME_OK; no internal font failure or debug PDF',flush=True)
           print('PUBLIC_WRAPPER_PREFLIGHT_OK; no artifact publication; not Windows 10 acceptance',flush=True)
           '@
           $path = Join-Path $env:RUNNER_TEMP 'png-ocr-wrapper-preflight.py'
