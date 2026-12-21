@@ -1,0 +1,68 @@
+name: Minimal OCR dependency plan
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/minimal-ocr-plan.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  plan:
+    if: github.event.repository.private == false && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Resolve pinned public dependency plan without installing packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseline = 'd07e37a8b507a250a09696253b41e1a82df0240e'
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root) { throw 'Preinstalled vcpkg unavailable' }
+          $exe = Join-Path $root 'vcpkg.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'vcpkg unavailable' }
+          $revision = (& git -C $root rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $revision -ne $baseline) {
+            throw 'Runner vcpkg configuration differs from reviewed baseline'
+          }
+          $manifest = @'
+          {
+            "name": "minimal-ocr-plan",
+            "version-string": "0.1",
+            "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e",
+            "dependencies": [
+              { "name": "tesseract", "default-features": false },
+              { "name": "leptonica", "default-features": false }
+            ],
+            "overrides": [
+              { "name": "tesseract", "version": "5.5.5" },
+              { "name": "leptonica", "version": "1.87.0", "port-version": 1 }
+            ]
+          }
+          '@
+          $dir = Join-Path $env:RUNNER_TEMP 'minimal-ocr-plan'
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          Set-Content -LiteralPath (Join-Path $dir 'vcpkg.json') -Value $manifest -Encoding utf8
+          $env:VCPKG_DISABLE_METRICS = '1'
+          $env:VCPKG_BINARY_SOURCES = 'clear'
+          Push-Location $dir
+          try {
+            $plan = & $exe install --dry-run --triplet x64-windows --host-triplet x64-windows --binarysource=clear 2>&1
+            $code = $LASTEXITCODE
+            $plan | ForEach-Object { Write-Output "$_" }
+            if ($code -ne 0) { throw 'Dry-run failed' }
+            $lines = ($plan | ForEach-Object { "$_" }) -join "`n"
+            $entries = [regex]::Matches($lines,'(?im)^\s*\*?\s*([a-z0-9-]+)(?:\[[^\]]+\])?:x64-windows@([^\s]+)')
+            $names = @($entries | ForEach-Object { $_.Groups[1].Value })
+            if ($entries.Count -lt 2 -or $names -notcontains 'tesseract' -or $names -notcontains 'leptonica') { throw 'Missing parsed dependency plan' }
+            if (-not ($entries | Where-Object { $_.Groups[1].Value -eq 'tesseract' -and $_.Groups[2].Value -match '^5\.5\.5(?:#\d+)?$' })) { throw 'Unexpected Tesseract version' }
+            if (-not ($entries | Where-Object { $_.Groups[1].Value -eq 'leptonica' -and $_.Groups[2].Value -eq '1.87.0#1' })) { throw 'Unexpected Leptonica version' }
+            $forbidden = @('curl','libarchive','openssl','libssh2','libxml2')
+            if (@($names | Where-Object { $forbidden -contains $_ }).Count -ne 0) { throw 'Unexpected dependency in plan' }
+            Write-Output "PLAN_OK_REDUCED_DEPENDENCIES_ONLY; entries=$($entries.Count)"
+          } finally {
+            Pop-Location
+          }
