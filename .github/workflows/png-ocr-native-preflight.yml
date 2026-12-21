@@ -132,7 +132,7 @@ jobs:
           lept=single(r'(lib)?leptonica(?:-[\d.]+)?\.dll')
           single(r'(lib)?tesseract(?:[\d.]+)?\.dll')
           single(r'(lib)?png(?:16)?\.dll')
-          single(r'(lib)?zlib(?:1)?\.dll')
+          single(r'libz\.dll')
           for name in ['tesseract','leptonica','libpng','zlib']:
               f=installed/'share'/name/'copyright'
               assert f.is_file() and f.stat().st_size>100
