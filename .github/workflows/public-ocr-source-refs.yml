@@ -1,0 +1,101 @@
+name: Public OCR source ref discovery
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  discover:
+    # Must never run in a private or internal repository.
+    if: github.event.repository.private == false && github.event.repository.visibility == 'public'
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Discover public upstream release refs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = @'
+          """Read-only public upstream tag discovery; no project or input files."""
+          import json
+          import os
+          import platform
+          import re
+          import subprocess
+          import sys
+
+          UPSTREAM = (
+              ("tesseract", "https://github.com/tesseract-ocr/tesseract.git", ("5.5.4", "v5.5.4")),
+              ("tesserocr", "https://github.com/sirfz/tesserocr.git", ("2.13.0", "v2.13.0")),
+          )
+          HEX = re.compile(r"[0-9a-f]{40}")
+
+
+          def resolve(output, tags):
+              allowed = {f"refs/tags/{tag}" for tag in tags}
+              refs = {}
+              for line in output.splitlines():
+                  fields = line.split("\t")
+                  if len(fields) != 2:
+                      raise ValueError("Malformed ref")
+                  sha, ref = fields
+                  if not HEX.fullmatch(sha) or ref.removesuffix("^{}") not in allowed or ref in refs:
+                      raise ValueError("Unexpected or duplicate ref")
+                  refs[ref] = sha
+              found = []
+              for ref in sorted(allowed):
+                  if ref + "^{}" in refs and ref not in refs:
+                      raise ValueError("Peeled ref without tag")
+                  if ref in refs:
+                      found.append({"tag": ref.removeprefix("refs/tags/"), "tag_object": refs[ref],
+                                    "resolved_object": refs.get(ref + "^{}", refs[ref])})
+              if len(found) != 1:
+                  raise ValueError("Missing or ambiguous release tag")
+              return found[0]
+
+
+          def discover(url, tags):
+              patterns = [f"refs/tags/{tag}{suffix}" for tag in tags for suffix in ("", "^{}")]
+              env = {k: os.environ[k] for k in ("PATH","SystemRoot","SYSTEMROOT","WINDIR","TEMP","TMP")
+                     if k in os.environ}
+              env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                         GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+              cp = subprocess.run(
+                  ["git","-c","credential.helper=","-c","http.followRedirects=false",
+                   "-c","protocol.allow=never","-c","protocol.https.allow=always",
+                   "ls-remote","--exit-code","--tags",url,*patterns],
+                  env=env, capture_output=True, text=True, timeout=30, check=False,
+              )
+              if cp.returncode:
+                  raise ValueError("Public ref lookup failed")
+              return resolve(cp.stdout, tags)
+
+
+          def main():
+              if (os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                  or os.environ.get("RUNNER_OS") != "Windows"
+                  or os.environ.get("RUNNER_ARCH") != "X64"):
+                  raise ValueError("Expected manually triggered x64 Windows runner")
+              result = {"scope": "public_source_ref_discovery_only", "windows": platform.release(),
+                        "python": platform.python_version(),
+                        "refs": {name: discover(url, tags) for name, url, tags in UPSTREAM}}
+              # These are remote ref observations, not verified signatures or a build.
+              print(json.dumps(result, sort_keys=True))
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception:
+                  print("Source discovery failed; no build authorized.", file=sys.stderr)
+                  sys.exit(1)
+          '@
+          $path = Join-Path $env:RUNNER_TEMP 'public_source_refs.py'
+          Set-Content -LiteralPath $path -Value $source -Encoding utf8
+          try {
+            python -I -S -B $path
+            if ($LASTEXITCODE -ne 0) { throw 'Source discovery failed' }
+          } finally {
+            Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+          }
