@@ -251,7 +251,14 @@ jobs:
               with zipfile.ZipFile(path) as z:
                   members=z.namelist()
                   assert len(members)==len(set(members)) and len(members)==len({n.lower() for n in members})
-                  actual=set(members)
+                  dirs={i.filename for i in z.infolist() if i.is_dir()}
+                  permitted_dirs={'tesserocr/','tesserocr.libs/',dist+'licenses/',dist+'licenses/LICENSES/'} if repaired else set()
+                  assert dirs<=permitted_dirs, ('unexpected directory',sorted(dirs-permitted_dirs))
+                  for i in z.infolist():
+                      assert ((i.external_attr >> 16) & 0o170000)!=0o120000, 'symlink entry'
+                      if i.is_dir():
+                          assert i.file_size==0 and z.read(i)==b'', 'nonempty directory entry'
+                  actual=set(members)-dirs
                   expected=repair_names if repaired else names
                   assert expected<=actual and actual<=(expected|optional if repaired else expected), (sorted(actual-expected),sorted(expected-actual))
                   assert not z.testzip()
