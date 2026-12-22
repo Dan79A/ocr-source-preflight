@@ -1,0 +1,255 @@
+name: Public Linux PNG OCR preflight
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/public-linux-png-ocr.yml']
+permissions: {}
+jobs:
+  public-linux:
+    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Build and retain tested public Linux OCR for one day'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Pinned public source build and synthetic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >"$RUNNER_TEMP/public-linux.py" <<'PYTHON'
+          import base64, ctypes, hashlib, json, os, pathlib, re, struct, subprocess, sys, tempfile, zlib
+          P = pathlib.Path
+          baseline = 'd07e37a8b507a250a09696253b41e1a82df0240e'
+          root = P(os.environ['RUNNER_TEMP']) / 'pinned-public-vcpkg'
+          exe = root / 'vcpkg'
+          import shutil, urllib.request, zipfile, resource
+          assert not root.exists()
+          os.environ.update(VCPKG_DISABLE_METRICS='1',VCPKG_BINARY_SOURCES='clear',VCPKG_MAX_CONCURRENCY='4')
+          os.environ.update(CC='/usr/bin/gcc-13',CXX='/usr/bin/g++-13')
+          def run(args, **kw):
+              return subprocess.run([str(x) for x in args], check=True, **kw)
+          def capture(args, cwd=None):
+              return run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode('utf-8', 'replace')
+          def git(*args):
+              return run(['git','-C',root,*args], stdout=subprocess.PIPE).stdout
+          root.mkdir()
+          run(['git','init','-q',root])
+          run(['git','-C',root,'remote','add','origin','https://github.com/microsoft/vcpkg.git'])
+          run(['git','-C',root,'fetch','--depth=1','origin',baseline])
+          run(['git','-C',root,'checkout','--detach','FETCH_HEAD'])
+          assert git('rev-parse','HEAD').decode().strip() == baseline, 'Unexpected vcpkg baseline'
+          for cmd in (['/usr/bin/gcc-13','--version'],['cmake','--version'],['ninja','--version'],['patchelf','--version'],['getconf','GNU_LIBC_VERSION']):
+              print(capture(cmd).strip(),flush=True)
+          run(['bash',root/'bootstrap-vcpkg.sh','-disableMetrics'],cwd=root)
+          assert exe.is_file()
+          work = P(tempfile.mkdtemp(prefix='png-ocr-'))
+          overlay = work / 'ports'
+          triplets = work / 'triplets'
+          triplets.mkdir()
+          triplet = 'x64-linux-ocr-release'
+          (triplets / (triplet+'.cmake')).write_text('set(VCPKG_TARGET_ARCHITECTURE x64)\nset(VCPKG_CRT_LINKAGE dynamic)\nset(VCPKG_LIBRARY_LINKAGE dynamic)\nset(VCPKG_BUILD_TYPE release)\n',encoding='utf-8')
+          def replace_once(s, old, new):
+              assert s.count(old)==1, 'Unexpected port text: '+old
+              return s.replace(old,new)
+          def copy_reviewed_port(name, expected):
+              target=overlay/name
+              target.mkdir(parents=True)
+              names=git('ls-tree','-r','--name-only',baseline,'--','ports/'+name+'/').decode().splitlines()
+              assert names
+              for name_in_git in names:
+                  prefix='ports/'+name+'/'
+                  assert name_in_git.startswith(prefix)
+                  rel=P(name_in_git[len(prefix):])
+                  assert not rel.is_absolute() and '..' not in rel.parts
+                  path=target/rel
+                  path.parent.mkdir(parents=True,exist_ok=True)
+                  path.write_bytes(git('show',baseline+':'+name_in_git))
+              for filename, sha in expected.items():
+                  data=(target/filename).read_bytes()
+                  assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==sha, 'Unexpected port blob '+filename
+              return target
+          l=copy_reviewed_port('leptonica',{'vcpkg.json':'eb139a312907954788fc349a62c71ea7c1a1fb41','portfile.cmake':'8a1cd47c7dfb3d7e046b905f884e07b996bb261a','fix-pc-and-config.patch':'a8e05b67200627940f0a10e80a8efc01b3dc20f2','fix-cmake-target-includes.patch':'8e4eb0377ec20a54b5e613252b5cb82d4131dce1'})
+          t=copy_reviewed_port('tesseract',{'vcpkg.json':'f8f7f94df6612b094fa731d5b6bb492a2c1e4dd1','portfile.cmake':'78eec49cb43dabce13131d935820817516c2a278'})
+          def write(path,s):
+              path.write_bytes(s.encode('utf-8'))
+          def read(path):
+              return path.read_text(encoding='utf-8')
+          def write_json(path,obj):
+              write(path,json.dumps(obj,indent=2)+'\n')
+          lm=json.loads(read(l/'vcpkg.json'))
+          lm['port-version']=2
+          lm['dependencies']=[d for d in lm['dependencies'] if d!='libjpeg-turbo' and not (isinstance(d,dict) and d['name']=='tiff')]
+          lm.pop('default-features'); lm.pop('features')
+          # Source modification: downstream PNG-only build and exact upstream security backport.
+          write_json(l/'vcpkg.json',lm)
+          fix="--- a/src/bytearray.c\n+++ b/src/bytearray.c\n@@ -187,6 +187,10 @@ L_BYTEA  *ba;\n \n     if ((data = l_binaryReadStream(fp, &nbytes)) == NULL)\n         return (L_BYTEA *)ERROR_PTR(\"data not read\", __func__, NULL);\n+    if (nbytes > MaxArraySize) {\n+        LEPT_FREE(data);\n+        return (L_BYTEA *)ERROR_PTR(\"stream too large\", __func__, NULL);\n+    }\n     if ((ba = l_byteaCreate(nbytes)) == NULL) {\n         LEPT_FREE(data);\n         return (L_BYTEA *)ERROR_PTR(\"ba not made\", __func__, NULL);\n"
+          write(l/'upstream-c493a776.patch',fix)
+          lp=read(l/'portfile.cmake')
+          lp=replace_once(lp,'        fix-pc-and-config.patch','        upstream-c493a776.patch\n        fix-pc-and-config.patch')
+          start=lp.index('vcpkg_check_features('); end=lp.index('vcpkg_cmake_configure(',start)
+          lp=lp[:start]+lp[end:]
+          lp=replace_once(lp,'        '+chr(36)+'{FEATURE_OPTIONS}\n','        -DENABLE_ZLIB=ON\n        -DENABLE_PNG=ON\n        -DENABLE_GIF=OFF\n        -DENABLE_JPEG=OFF\n        -DENABLE_TIFF=OFF\n        -DENABLE_WEBP=OFF\n        -DENABLE_OPENJPEG=OFF\n        -DSTRICT_CONF=ON\n        -DBUILD_PROG=OFF\n')
+          lp=replace_once(lp,'        -DCMAKE_REQUIRE_FIND_PACKAGE_JPEG=TRUE\n','')
+          lp=replace_once(lp,'        -DCMAKE_REQUIRE_FIND_PACKAGE_TIFF=TRUE\n','')
+          lp=replace_once(lp,'    MAYBE_UNUSED_VARIABLES\n        CMAKE_REQUIRE_FIND_PACKAGE_GIF\n        CMAKE_REQUIRE_FIND_PACKAGE_OpenJPEG\n        CMAKE_REQUIRE_FIND_PACKAGE_WebP\n','')
+          write(l/'portfile.cmake',lp)
+          tm=json.loads(read(t/'vcpkg.json'))
+          tm['port-version']=2
+          tm['dependencies']=[{'name':'leptonica','default-features':False} if d=='leptonica' else d for d in tm['dependencies']]
+          tm.pop('default-features')
+          write_json(t/'vcpkg.json',tm)
+          tp=read(t/'portfile.cmake')
+          tp=replace_once(tp,'        -DLEPT_TIFF_RESULT=ON','        -DLEPT_TIFF_RESULT=1\n        -DDISABLE_TIFF=ON\n        -DGRAPHICS_DISABLED=ON\n        -DENABLE_NATIVE=OFF\n        -DOPENMP_BUILD=OFF')
+          # Activate the upstream guard for optional debug caption fonts, not a new codec.
+          tp=replace_once(tp,'vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS',
+              'vcpkg_replace_string("${SOURCE_PATH}/CMakeLists.txt" "add_definitions(-DHAVE_CONFIG_H)" "add_definitions(-DHAVE_CONFIG_H)\nadd_compile_definitions(TESSERACT_DISABLE_DEBUG_FONTS)")\n\nvcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS')
+          tp=replace_once(tp,'        -DUSE_SYSTEM_ICU=True','        -DUSE_SYSTEM_ICU=True\n        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
+          write(t/'portfile.cmake',tp)
+          manifest={'name':'png-ocr-native-preflight','version-string':'0.1','builtin-baseline':baseline,'dependencies':[{'name':'tesseract','default-features':False}],'overrides':[{'name':'libpng','version':'1.6.59','port-version':1},{'name':'zlib','version':'1.4'}]}
+          write_json(work/'vcpkg.json',manifest)
+          for n in ['libpng','zlib']:
+              print('PORT',n,git('rev-parse',baseline+':ports/'+n+'/portfile.cmake').decode().strip(),flush=True)
+          for path in sorted(overlay.rglob('*')):
+              if path.is_file(): print('RECIPE_SHA256',path.relative_to(overlay),hashlib.sha256(path.read_bytes()).hexdigest(),flush=True)
+          os.environ['VCPKG_DISABLE_METRICS']='1'
+          os.environ['VCPKG_BINARY_SOURCES']='clear'
+          os.environ['VCPKG_MAX_CONCURRENCY']='4'
+          args=[exe,'install','--triplet',triplet,'--host-triplet','x64-linux','--overlay-ports='+str(overlay),'--overlay-triplets='+str(triplets),'--binarysource=clear']
+          plan=capture(args+['--dry-run'],cwd=work)
+          print(plan,flush=True)
+          entries=re.findall(r'(?im)^\s*\*?\s*([a-z0-9-]+)(?:\[[^\]]+\])?:([a-z0-9-]+)@([^\s]+)',plan)
+          expected={('tesseract',triplet,'5.5.5#2'),('leptonica',triplet,'1.87.0#2'),('libpng',triplet,'1.6.59#1'),('zlib',triplet,'1.4'),('vcpkg-cmake','x64-linux','2026-11-09'),('vcpkg-cmake-config','x64-linux','2026-07-21')}
+          assert len(entries)==6 and set(entries)==expected, 'Dependency graph differs from exact reviewed plan'
+          print('PLAN_OK_PNG_ONLY; entries=6',flush=True)
+          # One bounded source build without binary caches.
+          run(args,cwd=work)
+          # Verify define in the actual generated native compilation command, not the CMake cache.
+          db=root/'buildtrees'/'tesseract'/(triplet+'-rel')/'compile_commands.json'
+          assert db.is_file(), 'Native compile command database absent'
+          commands=json.loads(db.read_text(encoding='utf-8-sig'))
+          selected=[x['command'] for x in commands if P(x['file']).name=='tesseractclass.cpp']
+          assert selected and all(re.search(r'(?:^|\s)[/-]D\s*"?TESSERACT_DISABLE_DEBUG_FONTS(?=["=\s]|$)',c) for c in selected), 'Native debug font define missing'
+          print('DEBUG_FONT_COMPILE_DEFINE_OK',len(selected),flush=True)
+          # Verify the actual extracted and patched file, not just the intended recipe.
+          candidates=list((root/'buildtrees'/'leptonica'/'src').rglob('bytearray.c'))
+          assert candidates, 'Patched Leptonica source not available for proof'
+          patched='60a6546d8bdd48fdbd5724d3586552d445349676d5d29ef8f13bac84c78fe9f0'
+          matches=[p for p in candidates if hashlib.sha256(p.read_bytes().replace(b'\r\n',b'\n')).hexdigest()==patched]
+          assert matches, 'Expected patched source hash not found'
+          print('PATCHED_SOURCE_SHA256',patched,flush=True)
+
+          installed=work/'vcpkg_installed'/triplet
+          staging=work/'public-output'; runtime=staging/'runtime'; runtime.mkdir(parents=True)
+          licenses=staging/'licenses'; licenses.mkdir()
+          bundled={'libtesseract.so.5','libleptonica.so.6','libpng16.so.16','libz.so.1'}
+          system={'libc.so.6','libm.so.6','libgcc_s.so.1','libstdc++.so.6','libpthread.so.0','libdl.so.2','librt.so.1','ld-linux-x86-64.so.2'}
+          def elf(n):
+              return capture(['readelf','-W','-h','-l','-d','-V',n])
+          for name in sorted(bundled):
+              src=installed/'lib'/name
+              assert src.resolve().is_relative_to((installed/'lib').resolve()) and src.is_file(),name
+              shutil.copyfile(src,runtime/name)
+          cli=installed/'tools'/'tesseract'/'tesseract'
+          assert cli.is_file()
+          shutil.copyfile(cli,runtime/'tesseract')
+          for p in sorted(runtime.iterdir()):
+              p.chmod(0o755)
+              before=hashlib.sha256(p.read_bytes()).hexdigest()
+              run(['patchelf','--set-rpath','$ORIGIN',p])
+              out=elf(p)
+              assert 'ELF64' in out and 'Advanced Micro Devices X86-64' in out
+              deps=re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]',out)
+              sonames=re.findall(r'\(SONAME\)\s+Library soname: \[([^\]]+)\]',out)
+              interps=re.findall(r'\[Requesting program interpreter: ([^\]]+)\]',out)
+              assert sonames==([] if p.name=='tesseract' else [p.name]),(p.name,sonames)
+              assert interps==(['/lib64/ld-linux-x86-64.so.2'] if p.name=='tesseract' else []),(p.name,interps)
+              assert len(deps)>0 and set(deps)<=bundled|system,(p.name,deps)
+              assert re.findall(r'\(RUNPATH\)\s+Library runpath: \[([^\]]+)\]',out)==['$ORIGIN']
+              assert not re.search(r'\((RPATH|AUDIT|DEPAUDIT|FILTER|AUXILIARY|TEXTREL)\)',out)
+              glibc=re.findall(r'Name: GLIBC_(\d+(?:\.\d+)+)',out)
+              assert all(tuple(map(int,x.split('.')))<=(2,39) for x in glibc) and 'GLIBC_PRIVATE' not in out
+              print('ELF_OK',p.name,'NEEDED',sorted(deps),'pre-patchelf',before,'sha256',hashlib.sha256(p.read_bytes()).hexdigest(),flush=True)
+          for name in ['tesseract','leptonica','libpng','zlib']:
+              src=installed/'share'/name/'copyright'
+              assert src.is_file() and src.stat().st_size>100
+              shutil.copyfile(src,licenses/(name+'.txt'))
+          models=[('fast','tessdata_fast','65727574dfcd264acbb0c3e07860e4e9e9b22185','934bcaf97ef3348413263331131c9fa7f55f30db333c711929c124fb635f7e1b'),
+          ('best','tessdata_best','e2aad9b983032bb1beff9133104a67cdbb87ca4d','d821773116d3c4e0360ea750066436c60ae45af02c39da3a840a543d761b3f41')]
+          for label,repo,rev,sha in models:
+              folder=staging/label;folder.mkdir()
+              with urllib.request.urlopen('https://raw.githubusercontent.com/tesseract-ocr/'+repo+'/'+rev+'/ces.traineddata',timeout=60) as response:
+                  blob=response.read(64*1024*1024+1)
+              assert 0<len(blob)<=64*1024*1024 and hashlib.sha256(blob).hexdigest()==sha
+              (folder/'ces.traineddata').write_bytes(blob)
+              print('MODEL_SHA256',label,sha,len(blob),flush=True)
+              # Model repository licence, from the pinned commit.
+              with urllib.request.urlopen('https://raw.githubusercontent.com/tesseract-ocr/'+repo+'/'+rev+'/LICENSE',timeout=60) as response:
+                  lic=response.read(65537)
+              assert 100<len(lic)<=65536 and b'Apache License' in lic
+              (licenses/(label+'-model.txt')).write_bytes(lic)
+          fixtures=staging/'fixtures';fixtures.mkdir()
+
+          fixtures_data={'line1.png': ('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'), 'line2.png': ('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', 'f53f70de84edad00f2f9e39cb6ea97b2058b07c6a48b3007e2f67014c07ca54d')}
+          answers=['Česká republika 12345', 'Žlutý kůň běží.']
+
+          for name,(data,sha) in fixtures_data.items():
+              raw=base64.b64decode(data,validate=True)
+              assert hashlib.sha256(raw).hexdigest()==sha
+              (fixtures/name).write_bytes(raw)
+          # Only newly built, audited public binaries execute on the disposable runner.
+          # Destination output is a fixed synthetic text comparison, not production OCR.
+          env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','LC_ALL':'C.UTF-8','OMP_THREAD_LIMIT':'1','HOME':str(work)}
+          def limits():
+              resource.setrlimit(resource.RLIMIT_AS,(512*1024*1024,512*1024*1024))
+              resource.setrlimit(resource.RLIMIT_CPU,(20,20))
+          def invoke(args):
+              p=subprocess.run([str(runtime/'tesseract'),*map(str,args)],env=env,cwd=work,capture_output=True,timeout=35,preexec_fn=limits)
+              assert len(p.stdout)+len(p.stderr)<=65536
+              return p
+          v=invoke(['--version'])
+          assert v.returncode==0 and re.search(rb'(?m)^tesseract 5\.5\.5\b',v.stdout+v.stderr)
+          print('VERSION_OK',v.stdout.decode('utf-8','replace'),flush=True)
+          for label,_,_,_ in models:
+              for mode in ('7','6'):
+                  for i,answer in enumerate(answers,1):
+                      p=invoke([str(fixtures/f'line{i}.png'),'stdout','--tessdata-dir',staging/label,'-l','ces','--oem','1','--psm',mode,'--dpi','300','-c','tessedit_write_images=0','-c','textord_tabfind_show_images=0','-c','classify_debug_level=0'])
+                      assert p.returncode==0 and p.stdout.decode('utf-8').strip()==answer,(label,mode,i,repr(p.stdout),repr(p.stderr))
+                      assert not re.search(rb'(?i)font|tiff|debug\.pdf|error',p.stderr),(label,mode,i,repr(p.stderr))
+                      print('PUBLIC_OCR_EXACT',label,mode,i,flush=True)
+          for name,raw in [('invalid.png',b'not PNG'),('tiny.gif',base64.b64decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'))]:
+              p=work/name;p.write_bytes(raw)
+              r=invoke([p,'stdout','--tessdata-dir',staging/'fast','-l','ces','--oem','1','--psm','7'])
+              assert r.returncode!=0 and not r.stdout,(name,r.returncode)
+              print('INVALID_REJECTED',name,flush=True)
+          missing=work/'no-model';missing.mkdir()
+          r=invoke([fixtures/'line1.png','stdout','--tessdata-dir',missing,'-l','ces'])
+          assert r.returncode!=0 and not r.stdout
+          assert not list(work.glob('*.pdf'))
+          print('MISSING_MODEL_REJECTED',flush=True)
+          # No internal files or output OCR text are packaged; only public runtime,
+          # public language models, generic two synthetic PNG fixtures and licences.
+          pins={p.relative_to(staging).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(staging.rglob('*')) if p.is_file()}
+          assert len(pins)==15,(len(pins),sorted(pins))
+          (staging/'SHA256SUMS.json').write_text(json.dumps(pins,sort_keys=True,indent=2)+'\n',encoding='ascii')
+          for n,h in pins.items():print('PUBLIC_FILE_SHA256',h,n,flush=True)
+          export=P(os.environ['RUNNER_TEMP'])/'tested-public-linux-ocr.zip'
+          assert not export.exists()
+          with zipfile.ZipFile(export,'x',zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(staging.rglob('*')):
+                  if p.is_file(): z.write(p,p.relative_to(staging).as_posix())
+          assert 0<export.stat().st_size<=32*1024*1024
+          print('PUBLIC_LINUX_ARTIFACT',export.stat().st_size,hashlib.sha256(export.read_bytes()).hexdigest(),flush=True)
+          print('PUBLIC_LINUX_OCR_PREFLIGHT_OK; synthetic only; not production acceptance',flush=True)
+
+          PYTHON
+          python3 -u "$RUNNER_TEMP/public-linux.py"
+      - name: Retain tested public Linux OCR for one day
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tested-public-linux-ocr
+          path: ${{ runner.temp }}/tested-public-linux-ocr.zip
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          include-hidden-files: false
+          overwrite: false
+          archive: true
