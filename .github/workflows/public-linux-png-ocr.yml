@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   public-linux:
-    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Build and retain tested public Linux OCR for one day'
+    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Retry pinned Linux OCR with all six exact source ports'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -23,11 +23,16 @@ jobs:
           import shutil, urllib.request, zipfile, resource
           assert not root.exists()
           os.environ.update(VCPKG_DISABLE_METRICS='1',VCPKG_BINARY_SOURCES='clear',VCPKG_MAX_CONCURRENCY='4')
-          os.environ.update(CC='/usr/bin/gcc-13',CXX='/usr/bin/g++-13')
+          os.environ.update(CC='/usr/bin/gcc-13',CXX='/usr/bin/g++-13',VCPKG_ROOT=str(root),VCPKG_INSTALLATION_ROOT=str(root))
           def run(args, **kw):
               return subprocess.run([str(x) for x in args], check=True, **kw)
           def capture(args, cwd=None):
-              return run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode('utf-8', 'replace')
+              proc=subprocess.run([str(x) for x in args],cwd=cwd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+              result=proc.stdout.decode('utf-8','replace')
+              if proc.returncode:
+                  print('FAILED_COMMAND_PUBLIC_DIAGNOSTIC',result[-20000:],flush=True)
+                  proc.check_returncode()
+              return result
           def git(*args):
               return run(['git','-C',root,*args], stdout=subprocess.PIPE).stdout
           root.mkdir()
@@ -103,7 +108,21 @@ jobs:
               'vcpkg_replace_string("${SOURCE_PATH}/CMakeLists.txt" "add_definitions(-DHAVE_CONFIG_H)" "add_definitions(-DHAVE_CONFIG_H)\nadd_compile_definitions(TESSERACT_DISABLE_DEBUG_FONTS)")\n\nvcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS')
           tp=replace_once(tp,'        -DUSE_SYSTEM_ICU=True','        -DUSE_SYSTEM_ICU=True\n        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
           write(t/'portfile.cmake',tp)
-          manifest={'name':'png-ocr-native-preflight','version-string':'0.1','builtin-baseline':baseline,'dependencies':[{'name':'tesseract','default-features':False}],'overrides':[{'name':'libpng','version':'1.6.59','port-version':1},{'name':'zlib','version':'1.4'}]}
+          # All six ports now come directly from the same exact pinned tree. The four
+          # previously implicit registry resolutions are pinned by reviewed port blobs.
+          # This removes reliance on historical tree objects in the shallow checkout;
+          # the dry-run still must match the identical six-item version/feature graph.
+          port_pins={
+           'libpng':({'vcpkg.json':'0b17d7362d59cebebdbc97fb8c174bf22ca03eb3','portfile.cmake':'d993266df0e9586408b4c79ad0b913ad898f4ec6'},'1.6.59',1),
+           'zlib':({'vcpkg.json':'4680ef72ccbe05ff3e13f219096c9e9e4f3f80c7','portfile.cmake':'70441b06a856824248bc5a81a9cc6adc57636a36'},'1.4',0),
+           'vcpkg-cmake':({'vcpkg.json':'6e1184261eb399261ce59441e7e269acab5c488e','portfile.cmake':'0b7dd502017ef7ccffa2638e29f203fee7b3d964'},'2026-11-09',0),
+           'vcpkg-cmake-config':({'vcpkg.json':'d9c6b6dc1819f7a287f3d3cc03ab580ead8a2d01','portfile.cmake':'fc3dbafd51847b5a4d427455c73a7f77527cd676'},'2026-07-21',0)}
+          for name,(pins,version,port_version) in port_pins.items():
+              folder=copy_reviewed_port(name,pins)
+              data=json.loads(read(folder/'vcpkg.json'))
+              assert data.get('version',data.get('version-date'))==version and data.get('port-version',0)==port_version
+          print('ALL_SIX_PORT_RECIPES_PINNED',flush=True)
+          manifest={'name':'png-ocr-native-preflight','version-string':'0.1','builtin-baseline':baseline,'dependencies':[{'name':'tesseract','default-features':False}]}
           write_json(work/'vcpkg.json',manifest)
           for n in ['libpng','zlib']:
               print('PORT',n,git('rev-parse',baseline+':ports/'+n+'/portfile.cmake').decode().strip(),flush=True)
@@ -238,6 +257,7 @@ jobs:
           assert 0<export.stat().st_size<=32*1024*1024
           print('PUBLIC_LINUX_ARTIFACT',export.stat().st_size,hashlib.sha256(export.read_bytes()).hexdigest(),flush=True)
           print('PUBLIC_LINUX_OCR_PREFLIGHT_OK; synthetic only; not production acceptance',flush=True)
+
 
           PYTHON
           python3 -u "$RUNNER_TEMP/public-linux.py"
