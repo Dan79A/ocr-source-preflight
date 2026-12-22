@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   public-linux:
-    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Select exact audited Linux package outputs by SONAME'
+    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Match Tesseract upstream major minor SONAME'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -162,13 +162,13 @@ jobs:
           installed=work/'vcpkg_installed'/triplet
           staging=work/'public-output'; runtime=staging/'runtime'; runtime.mkdir(parents=True)
           licenses=staging/'licenses'; licenses.mkdir()
-          bundled={'libtesseract.so.5','libleptonica.so.6','libpng16.so.16','libz.so.1'}
+          bundled={'libtesseract.so.5.5','libleptonica.so.6','libpng16.so.16','libz.so.1'}
           system={'libc.so.6','libm.so.6','libgcc_s.so.1','libstdc++.so.6','libpthread.so.0','libdl.so.2','librt.so.1','ld-linux-x86-64.so.2'}
           def elf(n):
               return capture(['readelf','-W','-h','-l','-d','-V',n])
           # Exact build-package paths observed in the successful source compilation log.
           # Do not rely on an installed SONAME symlink or guess a versioned file.
-          outputs={'libtesseract.so.5':('tesseract','libtesseract.so.5.5.5'),
+          outputs={'libtesseract.so.5.5':('tesseract','libtesseract.so.5.5.5'),
                    'libleptonica.so.6':('leptonica','libleptonica.so.6.0.0'),
                    'libpng16.so.16':('libpng','libpng16.so.16.59.0'),
                    'libz.so.1':('zlib','libz.so.1.4')}
@@ -177,7 +177,8 @@ jobs:
               directory=root/'packages'/(port+'_'+triplet)/'lib'
               src=directory/filename
               assert src.is_file() and not src.is_symlink() and src.resolve().parent==directory.resolve(),(name,filename)
-              assert re.findall(r'\(SONAME\)\s+Library soname: \[([^\]]+)\]',elf(src))==[name],name
+              actual_soname=re.findall(r'\(SONAME\)\s+Library soname: \[([^\]]+)\]',elf(src))
+              assert actual_soname==[name],(name,actual_soname)
               print('EXACT_PACKAGE_OUTPUT',port,filename,flush=True)
               shutil.copyfile(src,runtime/name)
           cli=root/'packages'/('tesseract_'+triplet)/'tools'/'tesseract'/'tesseract'
