@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   public-linux:
-    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Retry pinned Linux OCR with all six exact source ports'
+    if: github.event.repository.private == false && github.event.repository.visibility == 'public' && github.event.head_commit.message == 'Fix exact Linux triplet platform and build public OCR'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -50,7 +50,11 @@ jobs:
           triplets = work / 'triplets'
           triplets.mkdir()
           triplet = 'x64-linux-ocr-release'
-          (triplets / (triplet+'.cmake')).write_text('set(VCPKG_TARGET_ARCHITECTURE x64)\nset(VCPKG_CRT_LINKAGE dynamic)\nset(VCPKG_LIBRARY_LINKAGE dynamic)\nset(VCPKG_BUILD_TYPE release)\n',encoding='utf-8')
+          upstream_triplet=git('show',baseline+':triplets/x64-linux.cmake')
+          assert hashlib.sha1(b'blob '+str(len(upstream_triplet)).encode()+b'\0'+upstream_triplet).hexdigest()=='88221345605fd9b663347e50f8295cfa709ca8e1'
+          assert upstream_triplet.count(b'set(VCPKG_LIBRARY_LINKAGE static)')==1 and b'set(VCPKG_CMAKE_SYSTEM_NAME Linux)' in upstream_triplet
+          (triplets / (triplet+'.cmake')).write_bytes(upstream_triplet.replace(b'set(VCPKG_LIBRARY_LINKAGE static)',b'set(VCPKG_LIBRARY_LINKAGE dynamic)')+b'set(VCPKG_BUILD_TYPE release)\n')
+          print('PINNED_LINUX_TRIPLET_OK',flush=True)
           def replace_once(s, old, new):
               assert s.count(old)==1, 'Unexpected port text: '+old
               return s.replace(old,new)
@@ -257,6 +261,7 @@ jobs:
           assert 0<export.stat().st_size<=32*1024*1024
           print('PUBLIC_LINUX_ARTIFACT',export.stat().st_size,hashlib.sha256(export.read_bytes()).hexdigest(),flush=True)
           print('PUBLIC_LINUX_OCR_PREFLIGHT_OK; synthetic only; not production acceptance',flush=True)
+
 
 
           PYTHON
